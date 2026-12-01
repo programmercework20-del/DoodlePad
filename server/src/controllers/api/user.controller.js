@@ -10,7 +10,7 @@ import Block from "../../models/Block.js";
 import { sendSmsOtp } from "../../utils/sendSmsOtp.js";
 // 🔥 REDIS & BUCKET IMPORT (Check paths carefully)
 // import redisClient from "../../config/redis.js"; 
-import { bucket } from "../../config/firebase.js";
+// import { bucket } from "../../config/firebase.js";
 import redisClient from "../../config/redis.js";
 import { bucket } from "../../config/firebase.js";
 import Post from "../../models/Post.js";
