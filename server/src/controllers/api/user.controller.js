@@ -11,6 +11,161 @@ import { sendSmsOtp } from "../../utils/sendSmsOtp.js";
 // 🔥 REDIS & BUCKET IMPORT (Check paths carefully)
 import redisClient from "../../config/redis.js"; 
 import { bucket } from "../../config/firebase.js";
+import redisClient from "../../config/redis.js";
+import { bucket } from "../../config/firebase.js";
+import Post from "../../models/Post.js";
+import Comment from "../../models/Comment.js";
+import Notification from "../../models/Notification.js";
+import Message from "../../models/Message.js";
+import ConversationParticipant from "../../models/ConversationParticipant.js";
+import { getIO, getOnlineUsers } from "../../socket/socket.js";
+
+
+export const deleteAccount = async (req, res) => {
+  const transaction = await sequelize.transaction();
+
+  try {
+    const userId = req.user.id;
+    const { password, reason } = req.body;
+    const CDN_BASE_URL = "http://34.160.65.14";
+
+    // 1. User fetch karo
+    const user = await User.findByPk(userId, { transaction });
+    if (!user) {
+      await transaction.rollback();
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+
+    // 2. Password verify karo (email/password users ke liye; Google/Apple login par skip)
+    if (user.password && password) {
+      const isMatch = await bcrypt.compare(password, user.password);
+      if (!isMatch) {
+        await transaction.rollback();
+        return res.status(401).json({ success: false, message: "Incorrect password" });
+      }
+    }
+
+    // 3. Background cleanup ke liye media URLs collect karo (FIX: mediaUrls plural array)
+    const mediaUrlsToDelete = [];
+    if (user.profilePhoto) mediaUrlsToDelete.push(user.profilePhoto);
+
+    const userPosts = await Post.findAll({
+      where: { userId },
+      attributes: ["id", "mediaUrls", "thumbnail"],
+      transaction
+    });
+
+    userPosts.forEach((p) => {
+      if (Array.isArray(p.mediaUrls)) {
+        p.mediaUrls.forEach((item) => {
+          const url = typeof item === "string" ? item : item?.url;
+          if (url) mediaUrlsToDelete.push(url);
+        });
+      }
+      if (p.thumbnail) mediaUrlsToDelete.push(p.thumbnail);
+    });
+
+    // 4. Child records delete karo (Foreign key safe order)
+    await Notification.destroy({
+      where: { [Op.or]: [{ senderId: userId }, { receiverId: userId }] },
+      transaction
+    });
+
+    await Block.destroy({
+      where: { [Op.or]: [{ blockerId: userId }, { blockedId: userId }] },
+      transaction
+    });
+
+    await Follower.destroy({
+      where: { [Op.or]: [{ followerId: userId }, { followingId: userId }] },
+      transaction
+    });
+
+    await Comment.destroy({
+      where: { userId },
+      transaction
+    });
+
+    await Message.destroy({
+      where: { [Op.or]: [{ senderId: userId }, { receiverId: userId }] },
+      transaction
+    });
+
+    await ConversationParticipant.destroy({
+      where: { userId },
+      transaction
+    });
+
+    await Post.destroy({
+      where: { userId },
+      transaction
+    });
+
+    // 5. Finally User record delete karo
+    await user.destroy({ transaction });
+
+    await transaction.commit();
+
+    console.log(`🗑️ Account permanently deleted: ${userId} | Reason: ${reason || "Not provided"}`);
+
+    // 6. Redis Cache Clear (Non-blocking)
+    if (redisClient?.isReady) {
+      Promise.all([
+        redisClient.del(`notifications:${userId}`),
+        redisClient.del(`unread_count:${userId}`),
+        redisClient.del(`message_notifications:${userId}`),
+        redisClient.del(`message_unread_count:${userId}`),
+        redisClient.del(`userPosts:${userId}`),
+        redisClient.del(`archivedPosts:${userId}`),
+        redisClient.del(`discover:${userId}`)
+      ]).catch((err) => console.error("⚠️ Redis cleanup warning:", err.message));
+    }
+
+    // 7. Active Socket Force-Disconnect
+    try {
+      const io = getIO();
+      const onlineUsers = getOnlineUsers();
+      const socketId = onlineUsers?.get(userId);
+      if (socketId && io) {
+        const socket = io.sockets.sockets.get(socketId);
+        if (socket) socket.disconnect(true);
+        onlineUsers.delete(userId);
+      }
+    } catch (socketErr) {
+      console.error("⚠️ Socket disconnect warning:", socketErr.message);
+    }
+
+    // 8. Background GCS Media Cleanup (API response ko block nahi karega)
+    if (mediaUrlsToDelete.length > 0 && bucket) {
+      setTimeout(async () => {
+        for (const url of mediaUrlsToDelete) {
+          try {
+            if (typeof url === "string" && url.startsWith(`${CDN_BASE_URL}/`)) {
+              const filePath = url.replace(`${CDN_BASE_URL}/`, "");
+              await bucket.file(filePath).delete({ ignoreNotFound: true });
+            }
+          } catch (gcsErr) {
+            console.error("⚠️ GCS file cleanup failed:", gcsErr.message);
+          }
+        }
+      }, 100);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Your account and associated data have been permanently deleted."
+    });
+
+  } catch (error) {
+    await transaction.rollback();
+    console.error("🔥 DELETE ACCOUNT ERROR:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to delete account",
+      error: error.message
+    });
+  }
+};
 
 export const signup = async (req, res) => {
   try {

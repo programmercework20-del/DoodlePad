@@ -16,6 +16,7 @@ import { createReport } from "../controllers/api/report.controller.js";
 import { toggleLikePost, getPostLikes } from "../controllers/api/postLike.controller.js";
 
 import {
+  deleteAccount,
   signup,
   login,
   sendVerificationOtp,
@@ -54,6 +55,7 @@ const router = express.Router();
 router.post("/google-login", googleLogin);
 
 /* ================= AUTH APIs ================= */
+router.delete("/delete-account", protect, deleteAccount);
 router.post("/signup", signup);
 router.post("/send-verification-otp", sendVerificationOtp);
 router.post("/verify-otp", verifyOtp);
