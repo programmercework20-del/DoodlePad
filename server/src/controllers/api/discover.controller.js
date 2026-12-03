@@ -1,9 +1,17 @@
+import { Op } from "sequelize";
+import User from "../../models/User.js";
+import Follower from "../../models/Follower.js";
+import Block from "../../models/Block.js";
+import Post from "../../models/Post.js";
+import redisClient from "../../config/redis.js";
+import sequelize from "../../config/db.js";
+
 export const getDiscoverPeople = async (req, res) => {
   try {
     const userId = req.user.id;
     const cacheKey = `discover:${userId}`;
 
-    // 🚀 1. REDIS CACHE CHECK
+    // 1. REDIS CACHE CHECK
     if (redisClient?.isReady) {
       const cachedData = await redisClient.get(cacheKey);
       if (cachedData) {
@@ -11,7 +19,7 @@ export const getDiscoverPeople = async (req, res) => {
       }
     }
 
-    // 🚀 2. FETCH USERS I ALREADY FOLLOW
+    // 2. FETCH USERS I ALREADY FOLLOW
     const myFollowing = await Follower.findAll({
       where: { followerId: userId, status: "accepted" },
       attributes: ["followingId"],
@@ -19,7 +27,7 @@ export const getDiscoverPeople = async (req, res) => {
     });
     const followingIds = myFollowing.map(f => f.followingId);
 
-    // 🚀 3. FETCH BLOCKED USERS (Both Directions)
+    // 3. FETCH BLOCKED USERS (Both Directions)
     const blocked = await Block.findAll({
       where: {
         [Op.or]: [
@@ -34,7 +42,7 @@ export const getDiscoverPeople = async (req, res) => {
 
     const excludeUserIds = [userId, ...followingIds, ...blockedIds];
 
-    // 🚀 4. OPTIMIZED MUTUAL SEARCH
+    // 4. OPTIMIZED MUTUAL SEARCH
     const mutualFollowings = await Follower.findAll({
       where: {
         followerId: { [Op.in]: followingIds.length ? followingIds : [userId] },
@@ -66,7 +74,7 @@ export const getDiscoverPeople = async (req, res) => {
     const candidateIds = mutualFollowings.map(m => m.followingId);
     const mutualCountMap = new Map(mutualFollowings.map(m => [m.followingId, parseInt(m.mutualCount)]));
 
-    // 🚀 5. BATCH QUERIES (FIX: isDeactivated: false moved inside where)
+    // 5. BATCH QUERIES (isDeactivated properly inside where)
     const [users, postCounts] = await Promise.all([
       User.findAll({
         where: {
@@ -87,7 +95,7 @@ export const getDiscoverPeople = async (req, res) => {
 
     const postCountMap = new Map(postCounts.map(p => [p.userId, parseInt(p.totalPosts)]));
 
-    // 🚀 6. SCORING MATRIX & RANKING LAYERS
+    // 6. SCORING MATRIX & RANKING LAYERS
     const now = Date.now();
     const rankedUsers = users.map(user => {
       let score = 0;
@@ -123,7 +131,7 @@ export const getDiscoverPeople = async (req, res) => {
 
     const finalResult = rankedUsers.slice(0, 20);
 
-    // 🚀 7. SAVE TO REDIS (10 Minutes Cache Expiry)
+    // 7. SAVE TO REDIS (10 Minutes Cache Expiry)
     if (redisClient?.isReady && finalResult.length > 0) {
       await redisClient.setEx(cacheKey, 600, JSON.stringify(finalResult));
     }

@@ -1,3 +1,12 @@
+import { Op, literal } from "sequelize";
+import Post from "../../models/Post.js";
+import User from "../../models/User.js";
+import Hashtag from "../../models/Hashtag.js";
+import HashtagUsage from "../../models/HashtagUsage.js";
+import Block from "../../models/Block.js";
+import { injectIsLikedFlag } from "../../utils/postHelpers.js";
+import Follower from "../../models/Follower.js";
+
 export const getExploreFeed = async (req, res) => {
   try {
     // Prevent stale/cached Explore responses after post deletion
@@ -7,13 +16,13 @@ export const getExploreFeed = async (req, res) => {
 
     const userId = req.user?.id;
 
-    // 🚀 Pagination Logic
+    // Pagination Logic
     const page = parseInt(req.query.page) || 1;
     const limit = parseInt(req.query.limit) || 15;
     const offset = (page - 1) * limit;
 
     // ========================================
-    // 🛡️ SAFE BLOCKED, SELF & FOLLOWINGS EXCLUSION
+    // SAFE BLOCKED, SELF & FOLLOWINGS EXCLUSION
     // ========================================
     let excludeUserIds = [];
 
@@ -38,7 +47,7 @@ export const getExploreFeed = async (req, res) => {
     const userExclusionCondition = excludeUserIds.length > 0 ? { [Op.notIn]: excludeUserIds } : undefined;
 
     // ========================================
-    // 🔥 TRENDING POSTS (The Main Infinite Grid)
+    // TRENDING POSTS (The Main Infinite Grid)
     // ========================================
     const trendingPosts = await Post.findAll({
       where: {
@@ -83,7 +92,7 @@ export const getExploreFeed = async (req, res) => {
     }
 
     // ========================================
-    // ⚡ PAGE 1 EXCLUSIVE DATA (Database Saver)
+    // PAGE 1 EXCLUSIVE DATA (Database Saver)
     // ========================================
     let recentPosts = [];
     let trendingHashtagPosts = [];
