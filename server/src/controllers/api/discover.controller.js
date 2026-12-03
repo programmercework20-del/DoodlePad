@@ -1,17 +1,9 @@
-import { Op } from "sequelize";
-import User from "../../models/User.js";
-import Follower from "../../models/Follower.js";
-import Block from "../../models/Block.js";
-import Post from "../../models/Post.js";
-import redisClient from "../../config/redis.js";
-import sequelize from "../../config/db.js";
-
 export const getDiscoverPeople = async (req, res) => {
   try {
     const userId = req.user.id;
     const cacheKey = `discover:${userId}`;
 
-    // 🚀 1. REDIS CACHE CHECK (High Performance Path)
+    // 🚀 1. REDIS CACHE CHECK
     if (redisClient?.isReady) {
       const cachedData = await redisClient.get(cacheKey);
       if (cachedData) {
@@ -40,14 +32,12 @@ export const getDiscoverPeople = async (req, res) => {
     });
     const blockedIds = blocked.map(b => b.blockerId === userId ? b.blockedId : b.blockerId);
 
-    // Exclusion list: Main khud, mere following, aur blocked users
     const excludeUserIds = [userId, ...followingIds, ...blockedIds];
 
-    // 🚀 4. OPTIMIZED MUTUAL SEARCH (No N+1 Loop)
-    // Sub-query to fetch potential candidates from people my followings follow
+    // 🚀 4. OPTIMIZED MUTUAL SEARCH
     const mutualFollowings = await Follower.findAll({
       where: {
-        followerId: { [Op.in]: followingIds.length ? followingIds : [userId] }, // Safety fallback
+        followerId: { [Op.in]: followingIds.length ? followingIds : [userId] },
         followingId: { [Op.notIn]: excludeUserIds },
         status: "accepted"
       },
@@ -57,13 +47,16 @@ export const getDiscoverPeople = async (req, res) => {
       ],
       group: ["followingId"],
       raw: true,
-      limit: 50 // Pull top 50 candidates for scoring layer
+      limit: 50
     });
 
     if (mutualFollowings.length === 0) {
-      // Agar mutual network khali hai, toh random active profiles fetch kar lo system fallback ke liye
       const randomActiveUsers = await User.findAll({
-        where: { id: { [Op.notIn]: excludeUserIds }, status: "active" },
+        where: {
+          id: { [Op.notIn]: excludeUserIds },
+          status: "active",
+          isDeactivated: false
+        },
         attributes: ["id", "username", "name", "profilePhoto", "bio", "isVerified", "lastActiveAt"],
         limit: 15
       });
@@ -73,11 +66,14 @@ export const getDiscoverPeople = async (req, res) => {
     const candidateIds = mutualFollowings.map(m => m.followingId);
     const mutualCountMap = new Map(mutualFollowings.map(m => [m.followingId, parseInt(m.mutualCount)]));
 
-    // 🚀 5. BATCH QUERIES: Fetch Candidate Data and Post Counts in 1-Shot
+    // 🚀 5. BATCH QUERIES (FIX: isDeactivated: false moved inside where)
     const [users, postCounts] = await Promise.all([
       User.findAll({
-        isDeactivated: false,
-        where: { id: { [Op.in]: candidateIds }, status: "active" },
+        where: {
+          id: { [Op.in]: candidateIds },
+          status: "active",
+          isDeactivated: false
+        },
         attributes: ["id", "username", "name", "profilePhoto", "bio", "isVerified", "lastActiveAt"],
         raw: true
       }),
@@ -96,19 +92,15 @@ export const getDiscoverPeople = async (req, res) => {
     const rankedUsers = users.map(user => {
       let score = 0;
 
-      // Layer A: Mutual Friends Count weighting
       const mutualCount = mutualCountMap.get(user.id) || 0;
       score += mutualCount * 10;
 
-      // Layer B: Engagement Presence
       if (user.profilePhoto) score += 2;
       if (user.isVerified) score += 3;
 
-      // Layer C: Post activity verification from memory map
       const postsCount = postCountMap.get(user.id) || 0;
       if (postsCount > 0) score += 5;
 
-      // Layer D: Recently Active (Last 24 Hours weight)
       if (user.lastActiveAt) {
         const diffHours = (now - new Date(user.lastActiveAt).getTime()) / (1000 * 60 * 60);
         if (diffHours < 24) score += 2;
@@ -127,10 +119,8 @@ export const getDiscoverPeople = async (req, res) => {
       };
     });
 
-    // Sort matching priority descending
     rankedUsers.sort((a, b) => b.score - a.score);
 
-    // Top 20 records return array slicing for production presentation
     const finalResult = rankedUsers.slice(0, 20);
 
     // 🚀 7. SAVE TO REDIS (10 Minutes Cache Expiry)

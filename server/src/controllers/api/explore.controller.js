@@ -1,17 +1,12 @@
-import { Op, literal } from "sequelize";
-import Post from "../../models/Post.js";
-import User from "../../models/User.js";
-import Hashtag from "../../models/Hashtag.js";
-import HashtagUsage from "../../models/HashtagUsage.js";
-import Block from "../../models/Block.js";
-import { injectIsLikedFlag } from "../../utils/postHelpers.js";
-import Follower from "../../models/Follower.js";
-
-
 export const getExploreFeed = async (req, res) => {
   try {
+    // Prevent stale/cached Explore responses after post deletion
+    res.set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.set("Pragma", "no-cache");
+    res.set("Expires", "0");
+
     const userId = req.user?.id;
-    
+
     // 🚀 Pagination Logic
     const page = parseInt(req.query.page) || 1;
     const limit = parseInt(req.query.limit) || 15;
@@ -21,18 +16,15 @@ export const getExploreFeed = async (req, res) => {
     // 🛡️ SAFE BLOCKED, SELF & FOLLOWINGS EXCLUSION
     // ========================================
     let excludeUserIds = [];
-    
+
     if (userId) {
-      // 1. Blocked Users
       const blocked = await Block.findAll({
         where: {
           [Op.or]: [{ blockerId: userId }, { blockedId: userId }]
         }
       });
-      // Isko sirf is block ke andar calculate kar rahe hain
       const blockedIdsArray = blocked.map(b => b.blockerId === userId ? b.blockedId : b.blockerId);
-      
-      // 2. 🔥 EXCLUDE FRIENDS (Jo already follow kiye hain)
+
       const myFollowing = await Follower.findAll({
         where: { followerId: userId, status: "accepted" },
         attributes: ["followingId"],
@@ -40,12 +32,11 @@ export const getExploreFeed = async (req, res) => {
       });
       const followingIdsArray = myFollowing.map(f => f.followingId);
 
-      // 3. Combine: Blocked + Friends + Khud (Self)
-      excludeUserIds = [...blockedIdsArray, ...followingIdsArray, userId]; 
+      excludeUserIds = [...blockedIdsArray, ...followingIdsArray, userId];
     }
 
-    // 🚀 FIX: Ab yahan globally excludeUserIds use ho raha hai, koi reference error nahi aayega
     const userExclusionCondition = excludeUserIds.length > 0 ? { [Op.notIn]: excludeUserIds } : undefined;
+
     // ========================================
     // 🔥 TRENDING POSTS (The Main Infinite Grid)
     // ========================================
@@ -62,7 +53,8 @@ export const getExploreFeed = async (req, res) => {
         model: User,
         as: "author",
         attributes: ["id", "name", "profilePhoto", "isVerified"],
-        where: { isPrivate: false, isDeactivated: false }
+        where: { isPrivate: false, isDeactivated: false },
+        required: true
       }],
       attributes: {
         include: [
@@ -72,35 +64,27 @@ export const getExploreFeed = async (req, res) => {
           ]
         ]
       },
-      // Secondary sort added so equal scores fallback to newest
       order: [[literal(`score`), "DESC"], ["createdAt", "DESC"]],
       limit: limit,
-      offset: offset 
+      offset: offset
     });
 
-    // 🎲 THE SHUFFLE MAGIC (For Pull-To-Refresh Alive Feel)
-    // Agar Page 1 hai, toh jin posts ka score 0 hai unko thoda shuffle kar do 
-    // taaki user ko same boring grid bar-bar na dikhe
     if (page === 1 && trendingPosts.length > 0) {
       const engagedPosts = trendingPosts.filter(p => p.dataValues.score > 0);
       const zeroScorePosts = trendingPosts.filter(p => p.dataValues.score == 0);
 
-      // Fisher-Yates Shuffle for zero-score posts
       for (let i = zeroScorePosts.length - 1; i > 0; i--) {
         const j = Math.floor(Math.random() * (i + 1));
         [zeroScorePosts[i], zeroScorePosts[j]] = [zeroScorePosts[j], zeroScorePosts[i]];
       }
-      
-      trendingPosts.length = 0; // Clear array
-      trendingPosts.push(...engagedPosts, ...zeroScorePosts); // Re-combine
+
+      trendingPosts.length = 0;
+      trendingPosts.push(...engagedPosts, ...zeroScorePosts);
     }
 
     // ========================================
     // ⚡ PAGE 1 EXCLUSIVE DATA (Database Saver)
     // ========================================
-    // Ye data sirf 1st page par load hoga, aage scroll karne par array empty jayega
-    // Isse duplicate data nahi aayega aur server ki jaan bach jayegi.
-    
     let recentPosts = [];
     let trendingHashtagPosts = [];
     let suggestedCreators = [];
@@ -115,7 +99,8 @@ export const getExploreFeed = async (req, res) => {
           model: User,
           as: "author",
           attributes: ["id", "name", "profilePhoto", "isVerified"],
-          where: { isPrivate: false, isDeactivated: false }
+          where: { isPrivate: false, isDeactivated: false },
+          required: true
         }],
         order: [["createdAt", "DESC"]],
         limit: 10
@@ -129,21 +114,30 @@ export const getExploreFeed = async (req, res) => {
           include: [{
             model: Post,
             as: "post",
-            where: { status: "active", ...(userExclusionCondition && { userId: userExclusionCondition }) },
+            where: {
+              status: "active",
+              ...(userExclusionCondition && { userId: userExclusionCondition })
+            },
+            required: true,
             include: [{
               model: User,
               as: "author",
               attributes: ["id", "name", "profilePhoto", "isVerified"],
-              where: { isPrivate: false, isDeactivated: false }
+              where: { isPrivate: false, isDeactivated: false },
+              required: true
             }]
           }],
           limit: 6
         });
-        
+
+        const activeHashtagPosts = usages
+          .filter(u => u.post && u.post.status === "active")
+          .map(u => u.post);
+
         trendingHashtagPosts.push({
           hashtag: hashtag.name,
           postsCount: hashtag.postsCount,
-          posts: usages.filter(u => u.post).map(u => u.post)
+          posts: activeHashtagPosts
         });
       }
 
@@ -151,7 +145,7 @@ export const getExploreFeed = async (req, res) => {
         where: {
           isDeactivated: false,
           ...(userExclusionCondition && { id: userExclusionCondition }),
-          isPrivate: false,
+          isPrivate: false
         },
         attributes: ["id", "name", "profilePhoto", "isVerified"],
         order: [["isVerified", "DESC"], ["createdAt", "DESC"]],
@@ -180,7 +174,7 @@ export const getExploreFeed = async (req, res) => {
 
     const formattedTrendingPosts = await injectIsLikedFlag(trendingPosts.map(formatPost), userId);
     const formattedRecentPosts = await injectIsLikedFlag(recentPosts.map(formatPost), userId);
-    
+
     const formattedTrendingHashtagPosts = page === 1 ? await Promise.all(
       trendingHashtagPosts.map(async (group) => ({
         ...group,
@@ -188,12 +182,8 @@ export const getExploreFeed = async (req, res) => {
       }))
     ) : [];
 
-    // 🚀 Check if more posts are available for Infinite Scroll
     const hasMore = trendingPosts.length === limit;
 
-    // ========================================
-    // FINAL RESPONSE
-    // ========================================
     return res.json({
       success: true,
       explore: {
