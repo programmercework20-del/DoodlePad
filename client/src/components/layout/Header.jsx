@@ -10,7 +10,7 @@ export default function Header() {
     const handleLogout = async () => {
         try {
             // 🔥 FIX 1: Full Backend API URL use karna hai
-            await fetch('https://doodlepad.programmerce.com/api/admin/logout', {
+           await fetch(`${import.meta.env.VITE_API_URL || 'https://doodlepad.in/api'}/admin/logout`, {
                 method: 'POST',
                 credentials: 'include',
             });
