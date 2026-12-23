@@ -19,6 +19,11 @@ import Notification from "../../models/Notification.js";
 import Message from "../../models/Message.js";
 import ConversationParticipant from "../../models/ConversationParticipant.js";
 import { getIO, getOnlineUsers } from "../../socket/socket.js";
+import {
+  getMediaUrl,
+  extractGcsFilePath,
+  CACHE_CONTROL_IMMUTABLE,
+} from "../../services/gcsService.js";
 
 
 export const deleteAccount = async (req, res) => {
@@ -27,7 +32,6 @@ export const deleteAccount = async (req, res) => {
   try {
     const userId = req.user.id;
     const { password, reason } = req.body;
-    const CDN_BASE_URL = "https://cdn.doodlepad.in"; // 🔥 PRO-LEVEL CDN BASE URL (From GCP Load Balancer)
 
     // 1. User fetch karo
     const user = await User.findByPk(userId, { transaction });
@@ -135,13 +139,13 @@ export const deleteAccount = async (req, res) => {
       console.error("⚠️ Socket disconnect warning:", socketErr.message);
     }
 
-    // 8. Background GCS Media Cleanup (API response ko block nahi karega)
+    // 8. Background GCS Media Cleanup (API response ko block nahi karega — CDN + GCS dono handle karega)
     if (mediaUrlsToDelete.length > 0 && bucket) {
       setTimeout(async () => {
         for (const url of mediaUrlsToDelete) {
           try {
-            if (typeof url === "string" && url.startsWith(`${CDN_BASE_URL}/`)) {
-              const filePath = url.replace(`${CDN_BASE_URL}/`, "");
+            const filePath = extractGcsFilePath(url);
+            if (filePath) {
               await bucket.file(filePath).delete({ ignoreNotFound: true });
             }
           } catch (gcsErr) {
@@ -1174,6 +1178,7 @@ export const uploadProfilePhoto = async (req, res) => {
     const stream = file.createWriteStream({
       metadata: {
         contentType: req.file.mimetype,
+        cacheControl: CACHE_CONTROL_IMMUTABLE,
       },
     });
 
@@ -1185,17 +1190,15 @@ export const uploadProfilePhoto = async (req, res) => {
     stream.on("finish", async () => {
       // Image public hone par uska URL banao
       await file.makePublic();
-      const publicUrl = `https://storage.googleapis.com/${bucket.name}/${fileName}`;
+      const publicUrl = getMediaUrl(fileName);
 
-      // Purani image bucket se delete karne ka logic (optional but good for space)
-      if (user.profilePhoto && user.profilePhoto.includes("storage.googleapis.com")) {
-        const oldFileName = user.profilePhoto.split(`${bucket.name}/`)[1];
-        if (oldFileName) {
-          try {
-            await bucket.file(oldFileName).delete();
-          } catch (delErr) {
-            console.log("Old profile photo deletion failed (might not exist):", delErr.message);
-          }
+      // Purani image bucket se delete karne ka logic (GCS + CDN dono handle karega)
+      const oldFileName = extractGcsFilePath(user.profilePhoto);
+      if (oldFileName) {
+        try {
+          await bucket.file(oldFileName).delete();
+        } catch (delErr) {
+          console.log("Old profile photo deletion failed (might not exist):", delErr.message);
         }
       }
 

@@ -1,7 +1,12 @@
 import Ad from "../../models/Ad.js";
 import redisClient from "../../config/redis.js";
-import { bucket } from "../../config/firebase.js"; 
+import { bucket } from "../../config/firebase.js";
 import sequelize from "../../config/db.js";
+import {
+  getMediaUrl,
+  extractGcsFilePath,
+  CACHE_CONTROL_IMMUTABLE,
+} from "../../services/gcsService.js";
 
 // ============================================================
 // 1. CREATE AD (With GCS Bucket Upload & Cache Eviction)
@@ -27,11 +32,14 @@ export const createAd = async (req, res) => {
       const blob = bucket.file(fileName);
       
       await blob.save(req.file.buffer, {
-        metadata: { contentType: req.file.mimetype },
+        metadata: {
+          contentType: req.file.mimetype,
+          cacheControl: CACHE_CONTROL_IMMUTABLE,
+        },
         resumable: false 
       });
       
-      imageUrl = `https://storage.googleapis.com/${bucket.name}/${fileName}`;
+      imageUrl = getMediaUrl(fileName);
     }
 
     const ad = await Ad.create({
@@ -121,7 +129,7 @@ export const deleteAd = async (req, res) => {
 
     if (ad.imageUrl) {
       try {
-        const fileUri = ad.imageUrl.split(`${bucket.name}/`)[1];
+        const fileUri = extractGcsFilePath(ad.imageUrl);
         if (fileUri) {
           await bucket.file(fileUri).delete();
           console.log(`🗑️ Deleted image from bucket: ${fileUri}`);

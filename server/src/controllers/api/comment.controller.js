@@ -8,6 +8,7 @@ import redisClient from "../../config/redis.js";
 import { bucket } from "../../config/firebase.js"; 
 import { getIO } from "../../socket/socket.js";
 import { injectCommentIsLikedFlag } from "../../utils/commentHelpers.js";
+import { getMediaUrl, CACHE_CONTROL_IMMUTABLE } from "../../services/gcsService.js";
 
 export const addComment = async (req, res) => {
   try {
@@ -22,10 +23,13 @@ export const addComment = async (req, res) => {
       const fileName = `comments/comment_${userId}_${Date.now()}`;
       const blob = bucket.file(fileName);
       await blob.save(req.file.buffer, { 
-        metadata: { contentType: req.file.mimetype },
+        metadata: {
+          contentType: req.file.mimetype,
+          cacheControl: CACHE_CONTROL_IMMUTABLE,
+        },
         resumable: false 
       });
-      mediaUrl = `https://storage.googleapis.com/${bucket.name}/${fileName}`;
+      mediaUrl = getMediaUrl(fileName);
     }
 
     const post = await Post.findByPk(postId);
@@ -134,6 +138,7 @@ export const addComment = async (req, res) => {
     return res.status(500).json({ success: false, message: "Failed to add comment" });
   }
 };
+
 export const getPostComments = async (req, res) => {
   try {
     const { postId } = req.params;

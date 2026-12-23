@@ -798,7 +798,7 @@ export const getProfileLikers = async (req, res) => {
     });
 
   } catch (error) {
-    console.error("🔥 GET Profile Likers Error:", error);
+    console.error("GET Profile Likers Error:", error);
     return res.status(500).json({ success: false, message: "Failed to fetch likers" });
   }
 };
