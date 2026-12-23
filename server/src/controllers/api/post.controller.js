@@ -18,7 +18,7 @@ import sharp from "sharp"; // 🔥 PRO-LEVEL: For generating WebP from Doodle SV
 import { startHlsConversion } from "../../services/transcoder.service.js";
 
 // 🔥 PRO-LEVEL CDN BASE URL (From GCP Load Balancer)
-const CDN_BASE_URL = "http://34.160.65.14";
+const CDN_BASE_URL = "https://cdn.doodlepad.in";
 
 // ==========================================
 // 📐 HELPER: Probe Video Orientation, Rotation, SAR & Target HLS Dimensions

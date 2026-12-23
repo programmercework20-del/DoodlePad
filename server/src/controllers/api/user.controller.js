@@ -27,7 +27,7 @@ export const deleteAccount = async (req, res) => {
   try {
     const userId = req.user.id;
     const { password, reason } = req.body;
-    const CDN_BASE_URL = "http://34.160.65.14";
+    const CDN_BASE_URL = "https://cdn.doodlepad.in"; // 🔥 PRO-LEVEL CDN BASE URL (From GCP Load Balancer)
 
     // 1. User fetch karo
     const user = await User.findByPk(userId, { transaction });

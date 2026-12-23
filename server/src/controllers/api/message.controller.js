@@ -309,7 +309,7 @@ export const sendMessage = async (req, res) => {
     const { content, type = "text", postId, replyToId } = req.body;
     const cleanReplyToId = cleanUuidInput(replyToId || req.body?.replyTo?.id);
     const clientMessageId = extractClientMessageId(req.body);
-    const CDN_BASE_URL = "http://34.160.65.14";
+    const CDN_BASE_URL = "https://cdn.doodlepad.in";
 
     console.log("📨 [sendMessage] Incoming body:", JSON.stringify(req.body));
 
@@ -607,7 +607,7 @@ export const sendCardMessage = async (req, res) => {
 
     const cleanReplyToId = cleanUuidInput(replyToId || req.body?.replyTo?.id);
     const clientMessageId = extractClientMessageId(req.body);
-    const CDN_BASE_URL = "http://34.160.65.14";
+    const CDN_BASE_URL = "https://cdn.doodlepad.in";
 
     console.log("📨 [sendCardMessage] Incoming body:", JSON.stringify(req.body));
 

@@ -6,7 +6,7 @@ const RAW_BUCKET_NAME = 'doodlepad-media-staging';
 const HLS_BUCKET_NAME = 'doodlepad-media-staging';
 const projectId = 'project-7531567b-e7c3-4c4e-8fe'; 
 const location = 'asia-south1';
-const HLS_BASE_URL = 'http://34.160.65.14';
+const HLS_BASE_URL = 'https://cdn.doodlepad.in';
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 function validateInputs(rawFileName, postUniqueId, orientation, fileType) {
