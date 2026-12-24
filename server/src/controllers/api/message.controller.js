@@ -9,7 +9,9 @@ import ffmpeg from "fluent-ffmpeg";
 import fs from "fs";
 import path from "path";
 import os from "os";
+import sharp from "sharp";
 import Block from "../../models/Block.js";
+import { getMediaUrl, CACHE_CONTROL_IMMUTABLE } from "../../services/gcsService.js";
 
 // 🔥 Doodle image rasterization
 import { generateDoodleImage } from "../../utils/doodleRenderer.js"; 
@@ -309,7 +311,6 @@ export const sendMessage = async (req, res) => {
     const { content, type = "text", postId, replyToId } = req.body;
     const cleanReplyToId = cleanUuidInput(replyToId || req.body?.replyTo?.id);
     const clientMessageId = extractClientMessageId(req.body);
-    const CDN_BASE_URL = "https://cdn.doodlepad.in";
 
     console.log("📨 [sendMessage] Incoming body:", JSON.stringify(req.body));
 
@@ -362,21 +363,27 @@ export const sendMessage = async (req, res) => {
     // Route A: Direct JSON Upload (Fast)
     if (req.body.mediaUrl || req.body.uploadedFileName) {
       const rawUrl = req.body.mediaUrl || req.body.uploadedFileName;
-      mediaUrl = rawUrl.startsWith('http') ? rawUrl : `${CDN_BASE_URL}/${rawUrl}`;
+      mediaUrl = rawUrl.startsWith('http') ? rawUrl : getMediaUrl(rawUrl);
       finalType = type; // FE determines type
       duration = req.body.duration ? parseFloat(req.body.duration) : null;
       
       if (req.body.thumbnailUrl || req.body.thumbnailFileName) {
          const rawThumb = req.body.thumbnailUrl || req.body.thumbnailFileName;
-         thumbnail = rawThumb.startsWith('http') ? rawThumb : `${CDN_BASE_URL}/${rawThumb}`;
+         thumbnail = rawThumb.startsWith('http') ? rawThumb : getMediaUrl(rawThumb);
       }
     }
     // Route B: Legacy Multipart Form Data (Fallback)
     else if (req.file) {
       const fileName = `chat_media/chat_${Date.now()}_${req.file.originalname}`;
       const blob = bucket.file(fileName);
-      await blob.save(req.file.buffer, { metadata: { contentType: req.file.mimetype } });
-      mediaUrl = `${CDN_BASE_URL}/${fileName}`;
+      await blob.save(req.file.buffer, {
+        metadata: {
+          contentType: req.file.mimetype,
+          cacheControl: CACHE_CONTROL_IMMUTABLE,
+        },
+        resumable: req.file.buffer.length > 5 * 1024 * 1024,
+      });
+      mediaUrl = getMediaUrl(fileName);
       const mime = req.file.mimetype;
       
       if (mime.startsWith("image")) {
@@ -427,9 +434,13 @@ export const sendMessage = async (req, res) => {
           const thumbFileName = `chat_thumbnails/t_${Date.now()}.jpg`;
           const thumbBlob = bucket.file(thumbFileName);
           await thumbBlob.save(fs.readFileSync(tempThumbPath), {
-            metadata: { contentType: 'image/jpeg' }
+            metadata: {
+              contentType: 'image/jpeg',
+              cacheControl: CACHE_CONTROL_IMMUTABLE,
+            },
+            resumable: false,
           });
-          thumbnail = `${CDN_BASE_URL}/${thumbFileName}`;
+          thumbnail = getMediaUrl(thumbFileName);
 
           if (fs.existsSync(tempVideoPath)) fs.unlinkSync(tempVideoPath);
           if (fs.existsSync(tempThumbPath)) fs.unlinkSync(tempThumbPath);
@@ -607,7 +618,6 @@ export const sendCardMessage = async (req, res) => {
 
     const cleanReplyToId = cleanUuidInput(replyToId || req.body?.replyTo?.id);
     const clientMessageId = extractClientMessageId(req.body);
-    const CDN_BASE_URL = "https://cdn.doodlepad.in";
 
     console.log("📨 [sendCardMessage] Incoming body:", JSON.stringify(req.body));
 
@@ -675,16 +685,38 @@ export const sendCardMessage = async (req, res) => {
       // 1. Direct JSON Upload check
       if (req.body.mainMediaUrl || req.body.uploadedImageName) {
         const raw = req.body.mainMediaUrl || req.body.uploadedImageName;
-        return raw.startsWith('http') ? raw : `${CDN_BASE_URL}/${raw}`;
+        return raw.startsWith('http') ? raw : getMediaUrl(raw);
       }
 
-      // 2. Fallback Multipart
+      // 2. Fallback Multipart (Compressed WebP + Immutable Cache for Fast Card Sync)
       if (cardType === "image" && req.files?.image) {
         const imageFile = req.files.image[0];
-        const fileName = `message_images/card_${senderId}_${Date.now()}.jpg`;
+        let uploadBuffer = imageFile.buffer;
+        let contentType = imageFile.mimetype || "image/jpeg";
+        let ext = ".jpg";
+
+        try {
+          uploadBuffer = await sharp(imageFile.buffer)
+            .rotate()
+            .resize({ width: 1080, height: 1920, fit: "inside", withoutEnlargement: true })
+            .webp({ quality: 80 })
+            .toBuffer();
+          contentType = "image/webp";
+          ext = ".webp";
+        } catch (imgErr) {
+          console.warn("⚠️ [CARD IMAGE OPTIMIZE FALLBACK] Using original buffer:", imgErr.message);
+        }
+
+        const fileName = `message_images/card_${senderId}_${Date.now()}${ext}`;
         const blob = bucket.file(fileName);
-        await blob.save(imageFile.buffer, { metadata: { contentType: imageFile.mimetype } });
-        return `${CDN_BASE_URL}/${fileName}`;
+        await blob.save(uploadBuffer, {
+          metadata: {
+            contentType,
+            cacheControl: CACHE_CONTROL_IMMUTABLE,
+          },
+          resumable: false,
+        });
+        return getMediaUrl(fileName);
       } 
       if (cardType === "doodle" && doodleData) {
         const parsedDoodlePaths = typeof doodleData === "string" ? JSON.parse(doodleData) : doodleData;
@@ -693,8 +725,14 @@ export const sendCardMessage = async (req, res) => {
           if (imageBuffer) {
             const fileName = `message_doodles/card_${senderId}_${Date.now()}.webp`;
             const blob = bucket.file(fileName);
-            await blob.save(imageBuffer, { metadata: { contentType: 'image/webp' } });
-            return `${CDN_BASE_URL}/${fileName}`;
+            await blob.save(imageBuffer, {
+              metadata: {
+                contentType: 'image/webp',
+                cacheControl: CACHE_CONTROL_IMMUTABLE,
+              },
+              resumable: false,
+            });
+            return getMediaUrl(fileName);
           }
         }
       }
@@ -706,7 +744,7 @@ export const sendCardMessage = async (req, res) => {
       if (req.body.audioUrl || req.body.uploadedAudioName) {
         const raw = req.body.audioUrl || req.body.uploadedAudioName;
         return {
-          url: raw.startsWith('http') ? raw : `${CDN_BASE_URL}/${raw}`,
+          url: raw.startsWith('http') ? raw : getMediaUrl(raw),
           duration: parseFloat(req.body.audioDuration || 0)
         };
       }
@@ -791,8 +829,14 @@ export const sendCardMessage = async (req, res) => {
 
         const fileName = `message_audios/card_${senderId}_${Date.now()}_audio${outExt}`;
         const blob = bucket.file(fileName);
-        await blob.save(uploadBuffer, { metadata: { contentType: finalContentType } });
-        return { url: `${CDN_BASE_URL}/${fileName}`, duration: localDuration };
+        await blob.save(uploadBuffer, {
+          metadata: {
+            contentType: finalContentType,
+            cacheControl: CACHE_CONTROL_IMMUTABLE,
+          },
+          resumable: false,
+        });
+        return { url: getMediaUrl(fileName), duration: localDuration };
       }
       return { url: null, duration: 0 };
     };
