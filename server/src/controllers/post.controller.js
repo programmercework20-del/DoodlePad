@@ -6,71 +6,147 @@ import { Op } from 'sequelize';
 // Get all posts with filters
 export const getFeedPosts = async (req, res) => {
   try {
-    const {
-      page = 1,
-      limit = 20,
-      search = "",
-      type = "all",
-      status = "all"
-    } = req.query;
+    // ✅ Admin Panel hamesha ?search=&type=&status=&page=1 bhejta hai
+    const isAdminPanelRequest =
+      "status" in req.query || "search" in req.query;
 
-    const parsedPage = parseInt(page, 10) || 1;
-    const parsedLimit = parseInt(limit, 10) || 20;
-    const offset = (parsedPage - 1) * parsedLimit;
+    /* =====================================================
+       1. ADMIN PANEL FLOW (Saari 429 posts + Filters)
+    ===================================================== */
+    if (isAdminPanelRequest) {
+      const {
+        page = 1,
+        limit = 20,
+        search = "",
+        type = "",
+        status = ""
+      } = req.query;
 
-    // Admin ke liye dynamic filters (koi expiry/isSaved restriction nahi)
-    const whereClause = {};
+      const parsedPage = parseInt(page, 10) || 1;
+      const parsedLimit = parseInt(limit, 10) || 20;
+      const offset = (parsedPage - 1) * parsedLimit;
 
-    if (type && type.toLowerCase() !== "all") {
-      whereClause.type = type;
+      const whereClause = {};
+
+      if (type && type.toLowerCase() !== "all") {
+        whereClause.type = type;
+      }
+
+      if (status && status.toLowerCase() !== "all") {
+        whereClause.status = status;
+      }
+
+      if (search && search.trim() !== "") {
+        whereClause.caption = { [Op.iLike]: `%${search.trim()}%` }; // MySQL ho toh Op.like kar dein
+      }
+
+      const { count, rows: posts } = await Post.findAndCountAll({
+        where: whereClause,
+        limit: parsedLimit,
+        offset,
+        distinct: true,
+        order: [["createdAt", "DESC"]],
+        include: [
+          {
+            model: User,
+            as: "author",
+            attributes: ["id", "name", "username", "profilePhoto"],
+            required: false
+          }
+        ]
+      });
+
+      return res.json({
+        success: true,
+        data: {
+          posts,
+          pagination: {
+            total: count,
+            page: parsedPage,
+            limit: parsedLimit,
+            totalPages: Math.ceil(count / parsedLimit)
+          }
+        }
+      });
     }
 
-    if (status && status.toLowerCase() !== "all") {
-      whereClause.status = status;
-    }
+    /* =====================================================
+       2. LIVE MOBILE APP FEED FLOW (100% Original Logic)
+    ===================================================== */
+    const userId = req.user.id;
+    const { page = 1, limit = 10 } = req.query;
+    const offset = (page - 1) * limit;
 
-    if (search && search.trim() !== "") {
-      // Note: PostgreSQL ho toh Op.like ki jagah Op.iLike use karein
-      whereClause.caption = { [Op.like]: `%${search.trim()}%` };
-    }
-
-    const { count, rows: posts } = await Post.findAndCountAll({
-      where: whereClause,
-      limit: parsedLimit,
-      offset,
-      distinct: true,
+    const posts = await Post.findAll({
+      where: {
+        status: "active",
+        [Op.or]: [
+          { isSaved: true },
+          { expiresAt: { [Op.gt]: new Date() } }
+        ]
+      },
+      limit: parseInt(limit, 10),
+      offset: parseInt(offset, 10),
       order: [["createdAt", "DESC"]],
       include: [
         {
           model: User,
           as: "author",
-          attributes: ["id", "name", "username", "profilePhoto"],
-          required: false // Author delete ho gaya ho tab bhi post dikhegi
+          attributes: ["id", "name", "username", "profilePhoto"]
+        },
+        {
+          model: Comment,
+          as: "comments",
+          limit: 2,
+          order: [["createdAt", "DESC"]],
+          include: [
+            {
+              model: User,
+              as: "user",
+              attributes: ["id", "name", "username"]
+            }
+          ]
         }
       ]
     });
 
+    const formattedPosts = await Promise.all(
+      posts.map(async (post) => {
+        const isLiked = await PostLike.findOne({
+          where: { postId: post.id, userId }
+        });
+
+        return {
+          id: post.id,
+          type: post.type,
+          caption: post.caption,
+          mediaUrls: post.mediaUrls || [post.mediaUrl],
+          createdAt: post.createdAt,
+          author: post.author,
+          stats: {
+            likes: post.likesCount,
+            comments: post.commentsCount,
+            shares: post.sharesCount
+          },
+          isLiked: !!isLiked,
+          previewComments: post.comments,
+          backgroundMusicUrl: post.backgroundMusicUrl || []
+        };
+      })
+    );
+
     return res.json({
       success: true,
-      data: posts,
-      posts, // Fallback agar frontend res.data.posts expect kar raha ho
-      pagination: {
-        total: count,
-        page: parsedPage,
-        limit: parsedLimit,
-        totalPages: Math.ceil(count / parsedLimit)
-      }
+      data: formattedPosts
     });
   } catch (error) {
-    console.error("Admin getPosts error:", error);
+    console.error("Feed/Posts error:", error);
     return res.status(500).json({
       success: false,
-      message: "Failed to fetch posts",
-      error: error.message
+      message: "Failed to fetch posts"
     });
   }
 };
-
 export const getPostById = async (req, res) => {
   try {
     const { id } = req.params;
