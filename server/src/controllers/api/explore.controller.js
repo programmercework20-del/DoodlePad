@@ -11,9 +11,9 @@ import redisClient from "../../config/redis.js";
 // ========================================
 // FEED ENGINE CONSTANTS
 // ========================================
-const ENGAGED_POOL_LIMIT = 45;
-const FRESH_POOL_LIMIT = 30;
-const MAX_SEEN_IDS = 80;
+const ENGAGED_POOL_LIMIT = 90;
+const FRESH_POOL_LIMIT = 60;
+const MAX_SEEN_IDS = 120;
 const LAST_TOP_GUARD_COUNT = 6;
 const SEEN_STATE_TTL_SECONDS = 1800; // 30 minutes
 const SESSION_SNAPSHOT_TTL_SECONDS = 900; // 15 minutes
@@ -181,6 +181,7 @@ export const getExploreFeed = async (req, res) => {
     // 2. TRENDING POSTS (Fresh Rotation on Page 1, Consistent Infinite Scroll on Page > 1)
     // ========================================
     let trendingPosts = [];
+    let page1FreshPool = [];
     let hasMore = false;
 
     if (page === 1) {
@@ -201,6 +202,8 @@ export const getExploreFeed = async (req, res) => {
           limit: FRESH_POOL_LIMIT
         })
       ]);
+
+      page1FreshPool = freshPool;
 
       // Merge & deduplicate candidate pools
       const poolMap = new Map();
@@ -331,23 +334,17 @@ export const getExploreFeed = async (req, res) => {
     }
 
     // ========================================
-    // 3. PAGE 1 EXCLUSIVE DATA (Parallelized — Zero N+1 Queries)
+    // 3. PAGE 1 EXCLUSIVE DATA (Reuses freshPool — Zero Redundant Query)
     // ========================================
     let recentPosts = [];
     let trendingHashtagPosts = [];
     let suggestedCreators = [];
 
     if (page === 1) {
-      const [recentPool, hashtags, creatorPool] = await Promise.all([
-        Post.findAll({
-          where: {
-            status: "active",
-            ...(userExclusionCondition && { userId: userExclusionCondition })
-          },
-          include: [activeAuthorInclude],
-          order: [["createdAt", "DESC"]],
-          limit: 20
-        }),
+      // Reuse already-fetched freshPool (already filtered for active + non-expired + public)
+      const recentPool = page1FreshPool.slice(0, 20);
+
+      const [hashtags, creatorPool] = await Promise.all([
         Hashtag.findAll({
           order: [["postsCount", "DESC"]],
           limit: 5
@@ -376,7 +373,7 @@ export const getExploreFeed = async (req, res) => {
       // Shuffle suggested creators pool so recommendations rotate on refresh
       suggestedCreators = fisherYatesShuffle(creatorPool).slice(0, 10);
 
-      // Parallelize hashtag usage queries (eliminates sequential N+1 loop)
+      // Parallelize hashtag usage queries (with active + non-expired guard)
       trendingHashtagPosts = await Promise.all(
         hashtags.map(async (hashtag) => {
           const usages = await HashtagUsage.findAll({
@@ -384,10 +381,7 @@ export const getExploreFeed = async (req, res) => {
             include: [{
               model: Post,
               as: "post",
-              where: {
-                status: "active",
-                ...(userExclusionCondition && { userId: userExclusionCondition })
-              },
+              where: baseTrendingWhere,
               required: true,
               include: [activeAuthorInclude]
             }],
@@ -410,33 +404,41 @@ export const getExploreFeed = async (req, res) => {
     }
 
     // ========================================
-    // 4. FORMAT & INJECT IS_LIKED (Parallelized)
+    // 4. FORMAT & INJECT IS_LIKED (Single Batched DB Call)
     // ========================================
     const formattedTrendingRaw = trendingPosts.map(formatPost);
     const formattedRecentRaw = recentPosts.map(formatPost);
+    const formattedHashtagRaw = page === 1
+      ? trendingHashtagPosts.map((group) => ({
+          ...group,
+          posts: group.posts.map(formatPost)
+        }))
+      : [];
 
-    const [
-      formattedTrendingPosts,
-      formattedRecentPosts,
-      formattedTrendingHashtagPosts
-    ] = await Promise.all([
-      formattedTrendingRaw.length
-        ? injectIsLikedFlag(formattedTrendingRaw, userId)
-        : Promise.resolve([]),
-      formattedRecentRaw.length
-        ? injectIsLikedFlag(formattedRecentRaw, userId)
-        : Promise.resolve([]),
-      page === 1
-        ? Promise.all(
-            trendingHashtagPosts.map(async (group) => ({
-              ...group,
-              posts: group.posts.length
-                ? await injectIsLikedFlag(group.posts.map(formatPost), userId)
-                : []
-            }))
-          )
-        : Promise.resolve([])
-    ]);
+    const uniquePostsMap = new Map();
+    for (const p of formattedTrendingRaw) uniquePostsMap.set(String(p.id), p);
+    for (const p of formattedRecentRaw) uniquePostsMap.set(String(p.id), p);
+    for (const group of formattedHashtagRaw) {
+      for (const p of group.posts) uniquePostsMap.set(String(p.id), p);
+    }
+
+    const uniquePostsList = Array.from(uniquePostsMap.values());
+    const enrichedList = uniquePostsList.length
+      ? await injectIsLikedFlag(uniquePostsList, userId)
+      : [];
+    const enrichedById = new Map(enrichedList.map((p) => [String(p.id), p]));
+
+    const applyEnriched = (p) => {
+      const enriched = enrichedById.get(String(p.id));
+      return enriched ? { ...enriched } : p;
+    };
+
+    const formattedTrendingPosts = formattedTrendingRaw.map(applyEnriched);
+    const formattedRecentPosts = formattedRecentRaw.map(applyEnriched);
+    const formattedTrendingHashtagPosts = formattedHashtagRaw.map((group) => ({
+      ...group,
+      posts: group.posts.map(applyEnriched)
+    }));
 
     // ========================================
     // 5. FINAL RESPONSE (100% Backward Compatible)
