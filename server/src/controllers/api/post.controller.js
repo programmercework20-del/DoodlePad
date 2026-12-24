@@ -13,12 +13,10 @@ import { injectIsLikedFlag } from "../../utils/postHelpers.js";
 import { getVideoDuration } from "../../utils/getVideoDuration.js";
 import Follower from "../../models/Follower.js";
 import sharp from "sharp"; // 🔥 PRO-LEVEL: For generating WebP from Doodle SVGs
+import { getMediaUrl, CACHE_CONTROL_IMMUTABLE } from "../../services/gcsService.js";
 
-// 🚨 YAHAN HLS CONVERTER IMPORT KIYA HAI
-import { startHlsConversion } from "../../services/transcoder.service.js";
-
-// 🔥 PRO-LEVEL CDN BASE URL (From GCP Load Balancer)
-const CDN_BASE_URL = "https://cdn.doodlepad.in";
+// 🚨 YAHAN HLS CONVERTER IMPORT KIYA HAI (Race-condition safe)
+import { startHlsConversionAndWait } from "../../services/transcoder.service.js";
 
 // ==========================================
 // 📐 HELPER: Probe Video Orientation, Rotation, SAR & Target HLS Dimensions
@@ -174,9 +172,14 @@ export const createPost = async (req, res) => {
           if (imageBuffer) {
             const fileName = `post_doodles_rendered/doodle_${userId}_${Date.now()}.webp`;
             const blob = bucket.file(fileName);
-            await blob.save(imageBuffer, { metadata: { contentType: 'image/webp' } });
+            await blob.save(imageBuffer, {
+              metadata: {
+                contentType: 'image/webp',
+                cacheControl: CACHE_CONTROL_IMMUTABLE,
+              }
+            });
 
-            const doodleImageUrl = `${CDN_BASE_URL}/${fileName}`;
+            const doodleImageUrl = getMediaUrl(fileName);
             thumbnail = doodleImageUrl; 
             mediaUrls.push(doodleImageUrl); 
           }
@@ -232,12 +235,15 @@ export const createPost = async (req, res) => {
 
       const fileName = `background_music/user_${userId}_${Date.now()}_music${bgmExt}`;
       await bucket.file(fileName).save(uploadBuffer, { 
-        metadata: { contentType: 'audio/mp4' },
+        metadata: {
+          contentType: 'audio/mp4',
+          cacheControl: CACHE_CONTROL_IMMUTABLE,
+        },
         resumable: uploadBuffer.length > 5 * 1024 * 1024,
       });
       
       backgroundAudios = [{
-        url: `${CDN_BASE_URL}/${fileName}`,
+        url: getMediaUrl(fileName),
         duration: parseFloat(parseFloat(calculatedAudioDuration).toFixed(2)) 
       }];
     } 
@@ -268,7 +274,7 @@ export const createPost = async (req, res) => {
     // ==========================================
     // 2. MAIN MEDIA UPLOAD
     // ==========================================
-   const tMediaStart = performance.now();
+    const tMediaStart = performance.now();
 
     // 🔥 NAYA FLOW (GCP Direct Upload via Frontend)
     if (req.body.uploadedFileName || req.body.backgroundMusic) {
@@ -278,7 +284,7 @@ export const createPost = async (req, res) => {
       // 1. Handle Main Media (Audio/Video/Image)
       if (req.body.uploadedFileName) {
         let fileName = req.body.uploadedFileName;
-        let fileUrl = `${CDN_BASE_URL}/${fileName}`;
+        let fileUrl = getMediaUrl(fileName);
 
         if (isAudio && (audioTrimStart > 0 || audioTrimDuration > 0)) {
            const tempInput = path.join(os.tmpdir(), `raw_main_${Date.now()}.m4a`);
@@ -319,10 +325,15 @@ export const createPost = async (req, res) => {
                const trimmedFileName = `post_audios/trimmed_${userId}_${Date.now()}.m4a`;
                const trimmedBuffer = fs.readFileSync(tempOutput);
                
-               await bucket.file(trimmedFileName).save(trimmedBuffer, { metadata: { contentType: 'audio/mp4' } });
+               await bucket.file(trimmedFileName).save(trimmedBuffer, {
+                 metadata: {
+                   contentType: 'audio/mp4',
+                   cacheControl: CACHE_CONTROL_IMMUTABLE,
+                 }
+               });
 
                fileName = trimmedFileName; 
-               fileUrl = `${CDN_BASE_URL}/${fileName}`; 
+               fileUrl = getMediaUrl(fileName); 
                console.log(`✅ Main Audio physically trimmed safely & saved: ${fileUrl}`);
            } catch (e) {
                console.error("⚠️ Main Audio GCP Trim Error:", e);
@@ -379,11 +390,14 @@ export const createPost = async (req, res) => {
             // 4. Upload thumbnail to GCP bucket
             const thumbFileName = `post_thumbnails/thumb_${userId}_${Date.now()}.jpg`;
             await bucket.file(thumbFileName).save(fs.readFileSync(tempThumbPath), { 
-              metadata: { contentType: 'image/jpeg' } 
+              metadata: {
+                contentType: 'image/jpeg',
+                cacheControl: CACHE_CONTROL_IMMUTABLE,
+              } 
             });
             
             // 5. Set thumbnail URL for database mapping
-            thumbnail = `${CDN_BASE_URL}/${thumbFileName}`;
+            thumbnail = getMediaUrl(thumbFileName);
             console.log(`✅ [THUMBNAIL SUCCESS] Thumbnail generated & saved: ${thumbnail}`);
             
           } catch (e) {
@@ -402,7 +416,7 @@ export const createPost = async (req, res) => {
       // 2. Handle Background Music (BGM Trimming)
       if (req.body.backgroundMusic) {
         let bgmFileName = req.body.backgroundMusic;
-        let bgmUrl = `${CDN_BASE_URL}/${bgmFileName}`;
+        let bgmUrl = getMediaUrl(bgmFileName);
         
         let rawTrimStart = req.body.bgmTrimStart !== undefined ? req.body.bgmTrimStart : req.body.trimStartSecs;
         let rawTrimDuration = req.body.bgmDuration !== undefined ? req.body.bgmDuration : req.body.durationSecs;
@@ -463,10 +477,15 @@ export const createPost = async (req, res) => {
                const trimmedFileName = `background_music/trimmed_${userId}_${Date.now()}.m4a`;
                const trimmedBuffer = fs.readFileSync(tempOutput);
                
-               await bucket.file(trimmedFileName).save(trimmedBuffer, { metadata: { contentType: 'audio/mp4' } });
+               await bucket.file(trimmedFileName).save(trimmedBuffer, {
+                 metadata: {
+                   contentType: 'audio/mp4',
+                   cacheControl: CACHE_CONTROL_IMMUTABLE,
+                 }
+               });
 
                bgmFileName = trimmedFileName; 
-               bgmUrl = `${CDN_BASE_URL}/${bgmFileName}`; 
+               bgmUrl = getMediaUrl(bgmFileName); 
                console.log(`✅ BGM physically trimmed & saved successfully: ${bgmUrl}`);
            } catch (e) {
                console.error(`⚠️ BGM GCP Trim Error:`, e);
@@ -559,8 +578,13 @@ export const createPost = async (req, res) => {
                     .on('end', resolve).on('error', reject);
                 });
                 const thumbFileName = `post_thumbnails/thumb_${userId}_${Date.now()}_${index}.jpg`;
-                await bucket.file(thumbFileName).save(fs.readFileSync(tempThumbPath), { metadata: { contentType: 'image/jpeg' } });
-                thumbnail = `${CDN_BASE_URL}/${thumbFileName}`;
+                await bucket.file(thumbFileName).save(fs.readFileSync(tempThumbPath), {
+                  metadata: {
+                    contentType: 'image/jpeg',
+                    cacheControl: CACHE_CONTROL_IMMUTABLE,
+                  }
+                });
+                thumbnail = getMediaUrl(thumbFileName);
             }
 
             await new Promise((resolve, reject) => {
@@ -579,11 +603,14 @@ export const createPost = async (req, res) => {
 
         // Upload to GCP
         await blob.save(uploadBuffer, {
-          metadata: { contentType: isAudio ? 'audio/mp4' : file.mimetype },
+          metadata: {
+            contentType: isAudio ? 'audio/mp4' : file.mimetype,
+            cacheControl: CACHE_CONTROL_IMMUTABLE,
+          },
           resumable: uploadBuffer.length > 5 * 1024 * 1024,
         });
 
-        const fileUrl = `${CDN_BASE_URL}/${fileName}`;
+        const fileUrl = getMediaUrl(fileName);
         if (isAudio) {
           backgroundAudios.push({ url: fileUrl, duration: parseFloat(parseFloat(calculatedMediaAudioDuration).toFixed(2)) });
           return null; 
@@ -624,37 +651,52 @@ export const createPost = async (req, res) => {
     // 🚨 3.5. MEDIA PROCESSING (HLS FOR VIDEO, DIRECT M4A FOR AUDIO)
     // ==========================================
     
-    // 🎥 1. ONLY VIDEO POSTS get HLS conversion (Now Orientation & Aspect-Ratio Aware!)
+    // 🎥 1. ONLY VIDEO POSTS get HLS conversion — Keep raw .mp4 live at 0s, swap to master.m3u8 ONLY after SUCCEEDED
     if (cleanType === 'video' && uploadedVideoFileName) {
-        const attemptHlsWithRetry = async (retries = 3) => {
-            for (let i = 1; i <= retries; i++) {
-                try {
-                    const hlsUrl = await startHlsConversion(
-                        uploadedVideoFileName,
-                        post.id,
-                        detectedVideoOrientation,
-                        3,
-                        'video',
-                        detectedVideoDimensions
-                    );
-                    
-                    if (hlsUrl) {
-                        await post.update({ mediaUrls: [hlsUrl] });
-                        console.log(`✅ [HLS SUCCESS] Post ${post.id} updated with ${detectedVideoOrientation.toUpperCase()} VIDEO HLS URL!`);
-                        if (redisClient?.isReady) await redisClient.del(`userPosts:${userId}`);
-                        return;
-                    }
-                } catch (err) {
-                    console.error(`⚠️ [HLS ATTEMPT ${i} FAILED]:`, err.message);
-                    if (i === retries) {
-                        console.error(`❌ [CRITICAL] HLS permanently failed for Video Post ${post.id}`);
-                    } else {
-                        await new Promise(res => setTimeout(res, 5000));
-                    }
-                }
+      (async () => {
+        try {
+          const hlsResult = await startHlsConversionAndWait(
+            uploadedVideoFileName,
+            post.id,
+            detectedVideoOrientation,
+            3,
+            'video',
+            detectedVideoDimensions
+          );
+
+          if (hlsResult && hlsResult.hlsUrl) {
+            // Best-effort: mark generated HLS files with immutable CDN cache-control
+            try {
+              const [hlsFiles] = await bucket.getFiles({ prefix: hlsResult.hlsPrefix });
+              await Promise.all(
+                hlsFiles.map((f) =>
+                  f.setMetadata({ cacheControl: CACHE_CONTROL_IMMUTABLE }).catch(() => {})
+                )
+              );
+            } catch (metaErr) {
+              console.warn(`⚠️ [HLS CACHE HEADER] Non-fatal metadata skip for Post ${post.id}:`, metaErr.message);
             }
-        };
-        attemptHlsWithRetry(); 
+
+            // Targeted column update so concurrent likes/views/status changes are never overwritten
+            await Post.update(
+              { mediaUrls: [hlsResult.hlsUrl] },
+              { where: { id: post.id } }
+            );
+            console.log(`✅ [HLS SWAPPED] Post ${post.id} upgraded to ${detectedVideoOrientation.toUpperCase()} HLS: ${hlsResult.hlsUrl}`);
+
+            if (redisClient?.isReady) {
+              await Promise.all([
+                redisClient.del(`userPosts:${userId}`),
+                redisClient.del(`feed:${userId}`),
+              ]).catch(() => {});
+            }
+          } else {
+            console.warn(`⚠️ [HLS FALLBACK KEPT] Post ${post.id} staying on direct MP4 CDN URL.`);
+          }
+        } catch (err) {
+          console.error(`❌ [HLS BACKGROUND ERROR] Post ${post.id}:`, err.message);
+        }
+      })();
     }
     // 🎵 2. AUDIO POSTS BYPASS HLS -> Update directly with pure .m4a link
     else if (cleanType === 'audio' && uploadedAudioFileName) {
@@ -663,7 +705,7 @@ export const createPost = async (req, res) => {
             
             const directAudioUrl = (post.mediaUrls && post.mediaUrls.length > 0) 
                 ? post.mediaUrls[0] 
-                : `${CDN_BASE_URL}/${uploadedAudioFileName}`;
+                : getMediaUrl(uploadedAudioFileName);
 
             await post.update({ 
                 backgroundAudios: [{ url: directAudioUrl, duration: correctDuration }] 
@@ -961,6 +1003,7 @@ export const generateResumableUploadUrl = async (req, res) => {
     const [uploadUrl] = await file.createResumableUpload({
       metadata: {
         contentType: contentType,
+        cacheControl: CACHE_CONTROL_IMMUTABLE,
       },
       origin: '*',
     });
@@ -969,7 +1012,7 @@ export const generateResumableUploadUrl = async (req, res) => {
       success: true,
       uploadUrl,
       fileName,
-      mediaUrl: `${process.env.CDN_BASE_URL}/${fileName}`
+      mediaUrl: getMediaUrl(fileName)
     });
 
   } catch (error) {
