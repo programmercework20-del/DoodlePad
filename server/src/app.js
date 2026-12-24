@@ -7,8 +7,10 @@ import compression from "compression";
 import hpp from "hpp";
 import config from "./config/env.js";
 import path from "path";
+import { performance } from "perf_hooks";
 
 const app = express();
+const SLOW_API_THRESHOLD_MS = 500;
 
 /* =========================
    GLOBAL MIDDLEWARES
@@ -50,8 +52,20 @@ app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 app.use(cookieParser());
 
+/* =========================
+   REQUEST & SLOW-API LOGGER (>500ms)
+========================= */
 app.use((req, res, next) => {
-  console.log(`${new Date().toISOString()} ${req.method} ${req.path}`);
+  const startMs = performance.now();
+  res.on("finish", () => {
+    const durationMs = Number((performance.now() - startMs).toFixed(1));
+    const logLine = `${new Date().toISOString()} ${req.method} ${req.originalUrl} ${res.statusCode} ${durationMs}ms`;
+    if (durationMs >= SLOW_API_THRESHOLD_MS) {
+      console.warn(`🐢 [SLOW API] ${logLine}`);
+    } else {
+      console.log(logLine);
+    }
+  });
   next();
 });
 

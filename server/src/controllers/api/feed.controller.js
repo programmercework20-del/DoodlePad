@@ -1,4 +1,5 @@
 import { Op } from "sequelize";
+import { performance } from "perf_hooks";
 import { User, Follower } from "../../models/index.js";
 import Post from "../../models/Post.js";
 import Ad from "../../models/Ad.js";
@@ -10,24 +11,49 @@ import redisClient from "../../config/redis.js";
 import asyncHandler from "../../utils/asyncHandler.js";
 import { injectIsLikedFlag } from "../../utils/postHelpers.js";
 
+const formatFeedPost = (post) => {
+  let parsedPaths = [];
+  if (post.type === "doodle" && post.content) {
+    try { parsedPaths = JSON.parse(post.content); } catch { parsedPaths = []; }
+  }
+
+  return {
+    id: post.id,
+    type: post.type,
+    caption: post.caption,
+    content: post.content,
+    location: post.location || null,
+    mediaUrls: post.mediaUrls || [],
+    mediaOrientation: post.mediaOrientation || "landscape",
+    thumbnail: post.thumbnail || null,
+    duration: post.duration || 0,
+    backgroundMusicUrl: post.backgroundMusicUrl || [],
+    paths: parsedPaths,
+    createdAt: post.createdAt,
+    likesCount: post.likesCount || 0,
+    commentsCount: post.commentsCount || 0,
+    viewsCount: post.viewsCount || 0,
+    sharesCount: post.sharesCount || 0,
+    user: post.author
+  };
+};
 
 export const getFeed = asyncHandler(async (req, res) => {
-  // ⏱️ PERF: Start Timer
-  const { performance } = await import('perf_hooks');
   const tStart = performance.now();
   const timeLog = {};
+  const now = new Date();
 
   const userId = req.user.id;
   const hashtagQuery = req.query.hashtag || req.query.name;
 
   // =====================================================
-  // 🔍 HASHAG INTERCEPTOR (Strict Zero Fallback & Stats Sync)
+  // 🔍 HASHTAG INTERCEPTOR (Strict Zero Fallback & Active/Expiry Guard)
   // =====================================================
   if (hashtagQuery) {
     const cleanTagName = hashtagQuery.replace(/^#/, "").trim().toLowerCase();
-    
+
     const hashtag = await Hashtag.findOne({ where: { name: cleanTagName } });
-    
+
     if (!hashtag) {
       return res.json({ success: true, feed: [], nextCursor: null });
     }
@@ -38,11 +64,16 @@ export const getFeed = asyncHandler(async (req, res) => {
         {
           model: Post,
           as: "post",
-          where: { status: "active" },
+          required: true,
+          where: {
+            status: "active",
+            [Op.or]: [{ isSaved: true }, { expiresAt: { [Op.gt]: now } }]
+          },
           include: [
             {
               model: User,
               as: "author",
+              required: true,
               where: { isDeactivated: false },
               attributes: ["id", "name", "username", "profilePhoto", "isVerified"]
             }
@@ -52,190 +83,211 @@ export const getFeed = asyncHandler(async (req, res) => {
       order: [["post", "createdAt", "DESC"]]
     });
 
-    const rawPosts = usages.map(u => u.post).filter(Boolean);
+    const rawPosts = usages.map((u) => u.post).filter(Boolean);
     if (rawPosts.length === 0) {
       return res.json({ success: true, feed: [], nextCursor: null });
     }
 
-    const formattedPosts = rawPosts.map(post => {
-      let parsedPaths = [];
-      if (post.type === "doodle" && post.content) {
-        try { parsedPaths = JSON.parse(post.content); } catch { parsedPaths = []; }
-      }
-
-      return {
-        id: post.id,
-        type: post.type,
-        caption: post.caption,
-        content: post.content,
-        location: post.location || null,
-        mediaUrls: post.mediaUrls || [],
-        mediaOrientation: post.mediaOrientation || 'landscape',
-        thumbnail: post.thumbnail || null, 
-        duration: post.duration || 0,
-        backgroundMusicUrl: post.backgroundMusicUrl || [], 
-        paths: parsedPaths,
-        createdAt: post.createdAt,
-        likesCount: post.likesCount || 0,        
-        commentsCount: post.commentsCount || 0,   
-        viewsCount: post.viewsCount || 0,
-        sharesCount: post.sharesCount || 0,
-        user: post.author
-      };
-    });
-
+    const formattedPosts = rawPosts.map(formatFeedPost);
     const feedWithLikes = await injectIsLikedFlag(formattedPosts, userId);
 
-    timeLog['Hashtag_TOTAL'] = (performance.now() - tStart).toFixed(2) + "ms";
-    console.log("📊 [PERF] GET /api/posts (HASHTAG) TIMING:", timeLog);
+    timeLog.Hashtag_TOTAL = (performance.now() - tStart).toFixed(1) + "ms";
+    console.log("📊 [PERF] GET /api/feed (HASHTAG):", timeLog);
 
     return res.json({
       success: true,
       feed: feedWithLikes,
-      nextCursor: null 
+      nextCursor: null
     });
   }
 
   // =====================================================
   // 🌍 NORMAL FEED LOGIC (Cursor & Ranking Based)
   // =====================================================
-  const limit = parseInt(req.query.limit) || 15;
-  const isRefresh = req.query.refresh === 'true'; 
+  const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 15));
+  const isRefresh = req.query.refresh === "true";
 
-  const cursor = req.query.cursor; 
-  const cursorDate = cursor ? new Date(cursor) : null;
+  const cursor = req.query.cursor;
+  const parsedCursor = cursor ? new Date(cursor) : null;
+  const cursorDate = parsedCursor && !isNaN(parsedCursor.getTime()) ? parsedCursor : null;
   const timeCondition = cursorDate ? { createdAt: { [Op.lt]: cursorDate } } : {};
 
   // =====================================
-  // 🚀 1. REDIS CACHE SYSTEM (Cursor Based)
+  // 🚀 1. REDIS CACHE SYSTEM (Instant Delete & HLS Sync Safe)
   // =====================================
-  const cacheKey = `user_feed:${userId}:c:${cursor || 'start'}:l:${limit}`;
-  
+  const cacheKey = `user_feed:${userId}:c:${cursor || "start"}:l:${limit}`;
+
   const tRedisStart = performance.now();
   if (redisClient?.isReady && !isRefresh) {
     try {
       const cachedFeed = await redisClient.get(cacheKey);
       if (cachedFeed) {
-        timeLog['Redis_GET_HIT'] = (performance.now() - tRedisStart).toFixed(2) + "ms";
+        timeLog.Redis_HIT = (performance.now() - tRedisStart).toFixed(1) + "ms";
         const parsedFeed = JSON.parse(cachedFeed);
-        const feedWithLikes = await injectIsLikedFlag(parsedFeed.feed, userId);
-        timeLog['TOTAL_DURATION_HIT'] = (performance.now() - tStart).toFixed(2) + "ms";
-        
-        console.log("📊 [PERF] GET /api/posts (CACHE HIT) TIMING:");
-        console.table(timeLog);
+        const cachedItems = Array.isArray(parsedFeed.feed) ? parsedFeed.feed : [];
 
-        return res.json({ 
-          success: true, 
-          feed: feedWithLikes, 
-          nextCursor: parsedFeed.nextCursor 
+        // Fast PK validation (~1-2ms): strips deleted/expired posts instantly & refreshes HLS URLs/counts
+        const cachedPostIds = cachedItems
+          .filter((item) => item && !item.isAd && item.id)
+          .map((item) => item.id);
+
+        let validFeed = cachedItems;
+        if (cachedPostIds.length > 0) {
+          const livePosts = await Post.findAll({
+            where: {
+              id: { [Op.in]: cachedPostIds },
+              status: "active",
+              [Op.or]: [{ isSaved: true }, { expiresAt: { [Op.gt]: now } }]
+            },
+            attributes: ["id", "mediaUrls", "likesCount", "commentsCount", "viewsCount", "sharesCount"],
+            raw: true
+          });
+
+          const liveMap = new Map(livePosts.map((p) => [String(p.id), p]));
+
+          validFeed = cachedItems
+            .filter((item) => {
+              if (!item) return false;
+              if (item.isAd) return true;
+              return liveMap.has(String(item.id));
+            })
+            .map((item) => {
+              if (item.isAd) return item;
+              const live = liveMap.get(String(item.id));
+              return {
+                ...item,
+                mediaUrls: live.mediaUrls || item.mediaUrls || [],
+                likesCount: live.likesCount ?? item.likesCount ?? 0,
+                commentsCount: live.commentsCount ?? item.commentsCount ?? 0,
+                viewsCount: live.viewsCount ?? item.viewsCount ?? 0,
+                sharesCount: live.sharesCount ?? item.sharesCount ?? 0
+              };
+            });
+        }
+
+        const feedWithLikes = await injectIsLikedFlag(validFeed, userId);
+        timeLog.TOTAL_HIT = (performance.now() - tStart).toFixed(1) + "ms";
+        console.log("📊 [PERF] GET /api/feed (CACHE HIT):", timeLog);
+
+        return res.json({
+          success: true,
+          feed: feedWithLikes,
+          nextCursor: parsedFeed.nextCursor
         });
       }
     } catch (cacheErr) {
       console.error("⚠️ Feed Redis Read Error:", cacheErr.message);
     }
   }
-  timeLog['Redis_GET_MISS'] = (performance.now() - tRedisStart).toFixed(2) + "ms";
+  timeLog.Redis_MISS = (performance.now() - tRedisStart).toFixed(1) + "ms";
 
   // =====================================
-  // 🚫 2. BLOCKED USERS
+  // 🚫👥 2 & 3. PARALLEL: BLOCKED + FOLLOWING USERS
   // =====================================
-  const tBlockedStart = performance.now();
-  const blockedUsers = await Block.findAll({
-    where: { [Op.or]: [{ blockerId: userId }, { blockedId: userId }] },
-    attributes: ["blockerId", "blockedId"],
-    raw: true
-  });
-  const blockedIds = blockedUsers.map(b => b.blockerId === userId ? b.blockedId : b.blockerId);
-  timeLog['Blocked_Query'] = (performance.now() - tBlockedStart).toFixed(2) + "ms";
+  const tRelationsStart = performance.now();
+  const [blockedUsers, following] = await Promise.all([
+    Block.findAll({
+      where: { [Op.or]: [{ blockerId: userId }, { blockedId: userId }] },
+      attributes: ["blockerId", "blockedId"],
+      raw: true
+    }),
+    Follower.findAll({
+      where: { followerId: userId, status: "accepted" },
+      attributes: ["followingId"],
+      raw: true
+    })
+  ]);
+
+  const blockedIds = blockedUsers.map((b) =>
+    String(b.blockerId) === String(userId) ? b.blockedId : b.blockerId
+  );
+  const blockedSet = new Set(blockedIds.map(String));
+
+  const followingIds = following.map((f) => f.followingId);
+  followingIds.push(userId);
+  const followingSet = new Set(followingIds.map(String));
+  const safeFollowingIds = followingIds.filter((id) => !blockedSet.has(String(id)));
+  const exploreExcludeIds = [...new Set([...followingIds, ...blockedIds])];
+  timeLog.Relations = (performance.now() - tRelationsStart).toFixed(1) + "ms";
 
   // =====================================
-  // 👥 3. FOLLOWING USERS
+  // 🔥🌍💰 4, 5, 6 & 9. PARALLEL: FOLLOWING + EXPLORE + TRENDING + ADS
   // =====================================
-  const tFollowingStart = performance.now();
-  const following = await Follower.findAll({
-    where: { followerId: userId, status: "accepted" },
-    attributes: ["followingId"],
-    raw: true
-  });
-  const followingIds = following.map(f => f.followingId);
-  followingIds.push(userId); 
-  const safeFollowingIds = followingIds.filter(id => !blockedIds.includes(id));
-  timeLog['Following_Query'] = (performance.now() - tFollowingStart).toFixed(2) + "ms";
+  const tPostsStart = performance.now();
+  const activeExpiryCondition = {
+    status: "active",
+    [Op.or]: [{ isSaved: true }, { expiresAt: { [Op.gt]: now } }]
+  };
+
+  const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+  const trendingTimeCondition = cursorDate
+    ? { [Op.and]: [{ [Op.gte]: sevenDaysAgo }, { [Op.lt]: cursorDate }] }
+    : { [Op.gte]: sevenDaysAgo };
+
+  const trendingWhere = {
+    ...activeExpiryCondition,
+    createdAt: trendingTimeCondition,
+    ...(blockedIds.length > 0 && { userId: { [Op.notIn]: blockedIds } })
+  };
+
+  const [followingPosts, explorePosts, trendingPosts, ads] = await Promise.all([
+    Post.findAll({
+      where: {
+        ...timeCondition,
+        ...activeExpiryCondition,
+        userId: safeFollowingIds.length > 0 ? { [Op.in]: safeFollowingIds } : { [Op.eq]: userId }
+      },
+      include: [{
+        model: User,
+        as: "author",
+        where: { isDeactivated: false },
+        attributes: ["id", "name", "username", "profilePhoto", "isVerified"]
+      }],
+      order: [["createdAt", "DESC"]],
+      limit
+    }),
+    Post.findAll({
+      where: {
+        ...timeCondition,
+        ...activeExpiryCondition,
+        userId: { [Op.notIn]: exploreExcludeIds }
+      },
+      include: [{
+        model: User,
+        as: "author",
+        where: { isPrivate: false, isDeactivated: false },
+        attributes: ["id", "name", "username", "profilePhoto", "isVerified"]
+      }],
+      order: [["createdAt", "DESC"]],
+      limit
+    }),
+    Post.findAll({
+      where: trendingWhere,
+      include: [{
+        model: User,
+        as: "author",
+        where: { isPrivate: false, isDeactivated: false },
+        attributes: ["id", "name", "username", "profilePhoto", "isVerified"]
+      }],
+      order: [["likesCount", "DESC"], ["createdAt", "DESC"]],
+      limit
+    }),
+    Ad.findAll({
+      where: {
+        status: "active",
+        startDate: { [Op.lte]: now },
+        endDate: { [Op.gte]: now }
+      },
+      order: [["priority", "DESC"]],
+      limit: Math.ceil(limit / 5),
+      raw: true
+    })
+  ]);
+  timeLog.Posts_And_Ads_Parallel = (performance.now() - tPostsStart).toFixed(1) + "ms";
 
   // =====================================
-  // 🔥 4. FOLLOWING POSTS (With Cursor)
+  // 🧠 7. MERGE, DEDUPLICATE & FORMAT
   // =====================================
-  const tFollowingPostsStart = performance.now();
-  const followingPosts = await Post.findAll({
-    where: {
-      ...timeCondition,
-      userId: safeFollowingIds.length > 0 ? { [Op.in]: safeFollowingIds } : { [Op.eq]: userId },
-      status: "active",
-      [Op.or]: [{ isSaved: true }, { expiresAt: { [Op.gt]: new Date() } }]
-    },
-    include: [{
-      model: User, as: "author",
-      where: { isDeactivated: false },
-      attributes: ["id", "name", "username", "profilePhoto", "isVerified"]
-    }],
-    order: [["createdAt", "DESC"]],
-    limit: limit
-  });
-  timeLog['Following_Posts_Query'] = (performance.now() - tFollowingPostsStart).toFixed(2) + "ms";
-
-  // =====================================
-  // 🌍 5. EXPLORE POSTS (With Cursor)
-  // =====================================
-  const tExploreStart = performance.now();
-  const explorePosts = await Post.findAll({
-    where: {
-      ...timeCondition,
-      userId: { [Op.notIn]: [...followingIds, ...blockedIds] },
-      status: "active",
-      [Op.or]: [{ isSaved: true }, { expiresAt: { [Op.gt]: new Date() } }]
-    },
-    include: [{
-      model: User, as: "author",
-      where: { isPrivate: false, isDeactivated: false }, 
-      attributes: ["id", "name", "username", "profilePhoto", "isVerified"]
-    }],
-    order: [["createdAt", "DESC"]], 
-    limit: limit
-  });
-  timeLog['Explore_Posts_Query'] = (performance.now() - tExploreStart).toFixed(2) + "ms";
-
-  // =====================================
-  // 🔥 6. TRENDING POSTS (With Cursor)
-  // =====================================
-  const tTrendingStart = performance.now();
-  const sevenDaysAgo = new Date();
-  sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-
-  let trendingTimeCondition = { [Op.gte]: sevenDaysAgo };
-  if (cursorDate) {
-    trendingTimeCondition = { [Op.and]: [{ [Op.gte]: sevenDaysAgo }, { [Op.lt]: cursorDate }] };
-  }
-
-  const trendingPosts = await Post.findAll({
-    where: {
-      userId: blockedIds.length > 0 ? { [Op.notIn]: blockedIds } : { [Op.notIn]: [] },
-      status: "active",
-      createdAt: trendingTimeCondition
-    },
-    include: [{
-      model: User, as: "author",
-      where: { isPrivate: false, isDeactivated: false }, 
-      attributes: ["id", "name", "username", "profilePhoto", "isVerified"]
-    }],
-    order: [["likesCount", "DESC"], ["createdAt", "DESC"]],
-    limit: limit
-  });
-  timeLog['Trending_Posts_Query'] = (performance.now() - tTrendingStart).toFixed(2) + "ms";
-
-  // =====================================
-  // 🧠 7. MERGE, DEDUPLICATE & FORMAT (Includes Doodle parsing)
-  // =====================================
-  const tMergeStart = performance.now();
   const allPosts = [...followingPosts, ...explorePosts, ...trendingPosts];
   const uniquePosts = [];
   const seen = new Set();
@@ -247,83 +299,51 @@ export const getFeed = asyncHandler(async (req, res) => {
     }
   }
 
-  let feed = uniquePosts.map(post => {
-    if (!post.author) return null;
-    let parsedPaths = [];
-    if (post.type === "doodle" && post.content) {
-      try { parsedPaths = JSON.parse(post.content); } catch { parsedPaths = []; }
-    }
-
-    return {
-      id: post.id,
-      type: post.type,
-      caption: post.caption,
-      content: post.content,
-      location: post.location || null,
-      mediaUrls: post.mediaUrls || [],
-      mediaOrientation: post.mediaOrientation || 'landscape',
-      thumbnail: post.thumbnail || null, 
-      duration: post.duration || 0,
-      backgroundMusicUrl: post.backgroundMusicUrl || [], 
-      paths: parsedPaths,
-      createdAt: post.createdAt,
-      likesCount: post.likesCount || 0,
-      commentsCount: post.commentsCount || 0,
-      viewsCount: post.viewsCount || 0,
-      sharesCount: post.sharesCount || 0,
-      user: post.author
-    };
-  }).filter(Boolean);
-  timeLog['Merge_Doodle_Format'] = (performance.now() - tMergeStart).toFixed(2) + "ms";
+  let feed = uniquePosts
+    .filter((post) => Boolean(post.author))
+    .map(formatFeedPost);
 
   // =====================================
   // 🧠 8. FEED RANKING & SHUFFLE
   // =====================================
-  const tRankStart = performance.now();
-  feed = feed.map(item => {
-    let score = (typeof calculateFeedScore === "function") ? calculateFeedScore(item) : 0;
-    if (followingIds.includes(item.user.id)) score += 20;
+  feed = feed.map((item) => {
+    let score = typeof calculateFeedScore === "function" ? calculateFeedScore(item) : 0;
+    if (followingSet.has(String(item.user.id))) score += 20;
     if (item.user.isVerified) score += 10;
     if (isRefresh) score += Math.floor(Math.random() * 50);
 
     return { ...item, score };
   });
 
-  feed.sort((a, b) => b.score - a.score || new Date(b.createdAt) - new Date(b.createdAt));
+  feed.sort((a, b) => b.score - a.score || new Date(b.createdAt) - new Date(a.createdAt));
   const paginatedFeed = feed.slice(0, limit).map(({ score, ...rest }) => rest);
-  timeLog['Ranking'] = (performance.now() - tRankStart).toFixed(2) + "ms";
 
   // =====================================
   // 💰 9. ADS INJECTION ENGINE
   // =====================================
-  const tAdsStart = performance.now();
-  const ads = await Ad.findAll({
-    where: { status: "active", startDate: { [Op.lte]: new Date() }, endDate: { [Op.gte]: new Date() } },
-    order: [["priority", "DESC"]],
-    limit: Math.ceil(paginatedFeed.length / 5),
-    raw: true
-  });
-
-  let finalFeed = [];
+  const finalFeed = [];
   let adIndex = 0;
   for (let i = 0; i < paginatedFeed.length; i++) {
     finalFeed.push(paginatedFeed[i]);
     if ((i + 1) % 5 === 0 && ads[adIndex]) {
       finalFeed.push({
-        type: "ad", id: ads[adIndex].id, title: ads[adIndex].title,
-        imageUrl: ads[adIndex].imageUrl, redirectUrl: ads[adIndex].redirectUrl, isAd: true
+        type: "ad",
+        id: ads[adIndex].id,
+        title: ads[adIndex].title,
+        imageUrl: ads[adIndex].imageUrl,
+        redirectUrl: ads[adIndex].redirectUrl,
+        isAd: true
       });
       adIndex++;
     }
   }
-  timeLog['Ads_Query_Inject'] = (performance.now() - tAdsStart).toFixed(2) + "ms";
 
   // =====================================
-  // 🚀 10. GENERATE NEXT CURSOR
+  // 🚀 10. GENERATE NEXT CURSOR & CACHE
   // =====================================
   let nextCursor = null;
   if (finalFeed.length > 0) {
-    const lastPost = [...finalFeed].reverse().find(item => !item.isAd);
+    const lastPost = [...finalFeed].reverse().find((item) => !item.isAd);
     if (lastPost) {
       nextCursor = lastPost.createdAt;
     }
@@ -331,24 +351,20 @@ export const getFeed = asyncHandler(async (req, res) => {
 
   const cacheData = { feed: finalFeed, nextCursor };
 
-  const tRedisSetStart = performance.now();
   if (redisClient?.isReady && finalFeed.length > 0) {
-    await redisClient.setEx(cacheKey, 180, JSON.stringify(cacheData)).catch(() => {});
+    redisClient.setEx(cacheKey, 180, JSON.stringify(cacheData)).catch(() => {});
   }
-  timeLog['Redis_SET'] = (performance.now() - tRedisSetStart).toFixed(2) + "ms";
 
   const tLikesStart = performance.now();
   const feedWithLikes = await injectIsLikedFlag(finalFeed, userId);
-  timeLog['Inject_Likes'] = (performance.now() - tLikesStart).toFixed(2) + "ms";
+  timeLog.Inject_Likes = (performance.now() - tLikesStart).toFixed(1) + "ms";
+  timeLog.TOTAL_MISS = (performance.now() - tStart).toFixed(1) + "ms";
 
-  timeLog['TOTAL_DURATION_MISS'] = (performance.now() - tStart).toFixed(2) + "ms";
-  
-  console.log("📊 [PERF] GET /api/posts (CACHE MISS) TIMING REPORT:");
-  console.table(timeLog);
+  console.log("📊 [PERF] GET /api/feed (CACHE MISS):", timeLog);
 
   return res.json({
     success: true,
     feed: feedWithLikes,
-    nextCursor: nextCursor
+    nextCursor
   });
 });
