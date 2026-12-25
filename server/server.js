@@ -1,3 +1,4 @@
+
 // // 🔥 Process handlers SABSE PEHLE — import se bhi pehle
 // process.on("unhandledRejection", (reason) => {
 //   console.error("🔥 UNHANDLED REJECTION:", reason);
@@ -16,17 +17,20 @@
 // import config from './src/config/env.js';
 // import http from "http";
 // import { initSocket } from "./src/socket/socket.js";
-// import { markExpiredPosts } from "./src/controllers/api/post.controller.js";
 // import Ad from './src/models/Ad.js';
 // import { Op } from 'sequelize';
 
+// // 🚀 IMPORT OUR NEW PRO-LEVEL AUTOMATION ENGINE
+// import { startPostExpirationCron } from "./src/jobs/postExpirationJob.js";
+
 // const PORT = config.port || 5000;
 
-// // 🔥 CRON JOB — har ghante expired posts archive karo
+// // 🔥 OLD CRON JOB — Keeping Ads logic only (Post logic moved to dedicated job)
 // cron.schedule("0 * * * *", async () => {
 //   try {
-//     console.log("⏳ Checking expired posts (every 1 hour)...");
-//     await markExpiredPosts();
+//     console.log("⏳ Checking expired Ads (every 1 hour)...");
+    
+//     // markExpiredPosts() hata diya kyunki ab wo kaam Grim Reaper job karega.
 
 //     await Ad.update(
 //       { status: "expired" },
@@ -62,6 +66,9 @@
 //     server.listen(PORT, "0.0.0.0", () => {
 //       console.log(`🚀 Server running on port ${PORT}`);
 //       console.log(`🌍 Environment: ${config.nodeEnv}`);
+      
+//       // 💀🤖 IGNITION: Start the new Pin/Unpin Automation Engine
+//       startPostExpirationCron();
 //     });
 
 //   } catch (error) {
@@ -88,16 +95,13 @@
 //     process.exit(1);
 //   }
 // });
-
 // 🔥 Process handlers SABSE PEHLE — import se bhi pehle
 process.on("unhandledRejection", (reason) => {
   console.error("🔥 UNHANDLED REJECTION:", reason);
-  // App crash nahi hogi
 });
 
 process.on("uncaughtException", (error) => {
   console.error("🔥 UNCAUGHT EXCEPTION:", error);
-  // App crash nahi hogi
 });
 
 import 'dotenv/config';
@@ -106,7 +110,7 @@ import { sequelize } from './src/models/index.js';
 import cron from "node-cron";
 import config from './src/config/env.js';
 import http from "http";
-import { initSocket } from "./src/socket/socket.js";
+import { initSocket, closeSocketAdapter } from "./src/socket/socket.js";
 import Ad from './src/models/Ad.js';
 import { Op } from 'sequelize';
 
@@ -119,8 +123,6 @@ const PORT = config.port || 5000;
 cron.schedule("0 * * * *", async () => {
   try {
     console.log("⏳ Checking expired Ads (every 1 hour)...");
-    
-    // markExpiredPosts() hata diya kyunki ab wo kaam Grim Reaper job karega.
 
     await Ad.update(
       { status: "expired" },
@@ -138,9 +140,6 @@ cron.schedule("0 * * * *", async () => {
 
 const server = http.createServer(app);
 
-// ✅ Socket.IO initialize
-initSocket(server);
-
 // ============================================================
 // START SERVER
 // ============================================================
@@ -153,10 +152,13 @@ const startServer = async () => {
       await sequelize.sync({ alter: true });
     }
 
+    // ✅ Initialize Socket.IO + Redis Cluster Adapter BEFORE listening
+    await initSocket(server);
+
     server.listen(PORT, "0.0.0.0", () => {
-      console.log(`🚀 Server running on port ${PORT}`);
+      console.log(`🚀 Server running on port ${PORT} (PID: ${process.pid})`);
       console.log(`🌍 Environment: ${config.nodeEnv}`);
-      
+
       // 💀🤖 IGNITION: Start the new Pin/Unpin Automation Engine
       startPostExpirationCron();
     });
@@ -175,6 +177,7 @@ startServer();
 process.on("SIGTERM", async () => {
   console.log("🛑 SIGTERM RECEIVED — Graceful shutdown...");
   try {
+    await closeSocketAdapter();
     await sequelize.close();
     server.close(() => {
       console.log("✅ Server closed gracefully");

@@ -20,6 +20,7 @@
     "author": "",
     "license": "MIT",
     "dependencies": {
+        "@socket.io/redis-adapter": "^8.3.0",
         "axios": "^1.18.0",
         "bcrypt": "^6.0.0",
         "bcryptjs": "^3.0.3",
@@ -42,6 +43,7 @@
         "nodemailer": "^8.0.3",
         "pg": "^8.11.3",
         "pg-hstore": "^2.3.4",
+        "redis": "^4.7.1",
         "sequelize": "^6.37.8",
         "sharp": "^0.35.3",
         "socket.io": "^4.8.3"

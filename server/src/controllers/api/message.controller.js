@@ -1,5 +1,6 @@
 import { Message, Conversation, ConversationParticipant, Follower, User, Post } from "../../models/index.js";
-import { getIO, getOnlineUsers } from "../../socket/socket.js";
+// import { getIO, getOnlineUsers } from "../../socket/socket.js";
+import { getIO, isUserOnline, joinUserSocketsToRoom } from "../../socket/socket.js";
 import { createNotification } from "../../services/notification.service.js";
 import { Op } from "sequelize";
 import redisClient from "../../config/redis.js";
@@ -537,9 +538,11 @@ export const sendMessage = async (req, res) => {
     await clearConversationCache(senderId, receiverId);
 
     try {
+      // const io = getIO();
+      // const onlineUsers = getOnlineUsers();
+      // const isReceiverOnline = onlineUsers.has(receiverId);
       const io = getIO();
-      const onlineUsers = getOnlineUsers();
-      const isReceiverOnline = onlineUsers.has(receiverId);
+const isReceiverOnline = await isUserOnline(receiverId);
 
       if (isReceiverOnline) {
         messageData.status = "delivered";
@@ -891,9 +894,12 @@ export const sendCardMessage = async (req, res) => {
     await clearConversationCache(senderId, receiverId);
 
     try {
+      // const io = getIO();
+      // const onlineUsers = getOnlineUsers();
+      // const isReceiverOnline = onlineUsers.has(receiverId);
       const io = getIO();
-      const onlineUsers = getOnlineUsers();
-      const isReceiverOnline = onlineUsers.has(receiverId);
+      const isReceiverOnline = await isUserOnline(receiverId);  
+
 
       if (isReceiverOnline) {
         messageData.status = "delivered";
@@ -1025,16 +1031,21 @@ export const getMessages = async (req, res) => {
 
     const realConversationId = conversation.id;
 
+    // try {
+    //   const io = getIO();
+    //   const onlineUsers = getOnlineUsers();
+    //   const userSocketSet = userId ? onlineUsers.get(userId) : null;
+    //   if (userSocketSet && typeof userSocketSet.forEach === "function") {
+    //     userSocketSet.forEach((sid) => {
+    //       io.sockets.sockets.get(sid)?.join(realConversationId);
+    //     });
+    //   }
+    // } catch (_) {}
     try {
-      const io = getIO();
-      const onlineUsers = getOnlineUsers();
-      const userSocketSet = userId ? onlineUsers.get(userId) : null;
-      if (userSocketSet && typeof userSocketSet.forEach === "function") {
-        userSocketSet.forEach((sid) => {
-          io.sockets.sockets.get(sid)?.join(realConversationId);
-        });
-      }
-    } catch (_) {}
+  if (userId) {
+    await joinUserSocketsToRoom(userId, realConversationId);
+  }
+} catch (_) {}
 
     const messages = await Message.findAll({
       where: { conversationId: realConversationId },
